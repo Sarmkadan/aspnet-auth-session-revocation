@@ -1,0 +1,202 @@
+using System.Security.Claims;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
+
+namespace AspNetAuthSessionRevocation.Tests;
+
+public sealed class SessionRevocationServiceTests : IDisposable
+{
+    private readonly FakeTimeProvider _time = new(new DateTimeOffset(2026, 5, 1, 9, 0, 0, TimeSpan.Zero));
+    private readonly InMemorySessionStore _store = new();
+    private readonly RecordingObserver _observer = new();
+    private readonly SessionRevocationOptions _options = new();
+    private readonly RevocationSnapshotProvider _snapshots;
+    private readonly SessionRevocationService _service;
+
+    public SessionRevocationServiceTests()
+    {
+        var options = Options.Create(_options);
+        _snapshots = new RevocationSnapshotProvider(_store, _time, options);
+        _service = new SessionRevocationService(_store, _store, _snapshots, [_observer, new ThrowingObserver()], _time, options, NullLogger<SessionRevocationService>.Instance);
+    }
+
+    [Fact]
+    public async Task Fresh_session_is_valid()
+    {
+        var session = await _service.StartSessionAsync("alice", "curl");
+        await _snapshots.RefreshAsync();
+
+        Assert.Equal(SessionCheckResult.Valid, await _service.CheckAsync(Principal("alice", session.SessionId), _time.GetUtcNow()));
+        Assert.False(string.IsNullOrWhiteSpace(session.SessionId));
+    }
+
+    [Fact]
+    public async Task Revoked_session_is_rejected_and_audited()
+    {
+        var session = await _service.StartSessionAsync("alice", null);
+
+        Assert.True(await _service.RevokeSessionAsync(session.SessionId, "alice", "lost-phone"));
+
+        Assert.Equal(SessionCheckResult.SessionRevoked, await _service.CheckAsync(Principal("alice", session.SessionId)));
+        var evt = Assert.Single(_observer.Events);
+        Assert.Equal(RevocationKind.Session, evt.Kind);
+        Assert.Equal("alice", evt.UserId);
+        Assert.Equal("lost-phone", evt.Reason);
+    }
+
+    [Fact]
+    public async Task Revoking_twice_emits_a_single_event()
+    {
+        var session = await _service.StartSessionAsync("alice", null);
+
+        await _service.RevokeSessionAsync(session.SessionId);
+        Assert.False(await _service.RevokeSessionAsync(session.SessionId));
+
+        Assert.Single(_observer.Events);
+    }
+
+    [Fact]
+    public async Task Revoke_user_rejects_older_credentials_but_allows_new_sign_in()
+    {
+        var old = await _service.StartSessionAsync("alice", null);
+        var oldIssued = _time.GetUtcNow();
+        _time.Advance(TimeSpan.FromMinutes(10));
+
+        var count = await _service.RevokeUserAsync("alice", "admin", "password-change");
+        var unregistered = Principal("alice", sid: null);
+
+        Assert.Equal(1, count);
+        Assert.Equal(SessionCheckResult.EpochRevoked, await _service.CheckAsync(Principal("alice", old.SessionId), oldIssued));
+        Assert.Equal(SessionCheckResult.EpochRevoked, await _service.CheckAsync(unregistered, oldIssued));
+
+        var fresh = await _service.StartSessionAsync("alice", null);
+        Assert.Equal(SessionCheckResult.Valid, await _service.CheckAsync(Principal("alice", fresh.SessionId), _time.GetUtcNow()));
+    }
+
+    [Fact]
+    public async Task Epoch_is_read_from_iat_claim_when_issue_time_not_passed()
+    {
+        var issued = _time.GetUtcNow();
+        _time.Advance(TimeSpan.FromSeconds(5));
+        await _service.RevokeUserAsync("alice");
+
+        var principal = Principal("alice", null, new Claim("iat", issued.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)));
+
+        Assert.Equal(SessionCheckResult.EpochRevoked, await _service.CheckAsync(principal));
+    }
+
+    [Fact]
+    public async Task Revoke_all_except_keeps_current_session()
+    {
+        var current = await _service.StartSessionAsync("alice", "laptop");
+        var other1 = await _service.StartSessionAsync("alice", "phone");
+        var other2 = await _service.StartSessionAsync("alice", "tablet");
+        var bob = await _service.StartSessionAsync("bob", null);
+
+        var count = await _service.RevokeAllExceptAsync("alice", current.SessionId);
+
+        Assert.Equal(2, count);
+        Assert.Equal(SessionCheckResult.Valid, await _service.CheckAsync(Principal("alice", current.SessionId)));
+        Assert.Equal(SessionCheckResult.SessionRevoked, await _service.CheckAsync(Principal("alice", other1.SessionId)));
+        Assert.Equal(SessionCheckResult.SessionRevoked, await _service.CheckAsync(Principal("alice", other2.SessionId)));
+        Assert.Equal(SessionCheckResult.Valid, await _service.CheckAsync(Principal("bob", bob.SessionId)));
+        Assert.Equal(new[] { other1.SessionId, other2.SessionId }.Order(), _observer.Events.Single().SessionIds.Order());
+    }
+
+    [Fact]
+    public async Task Fresh_snapshot_hides_revocations_made_elsewhere_until_it_goes_stale()
+    {
+        var session = await _service.StartSessionAsync("alice", null);
+        await _snapshots.RefreshAsync();
+        await _store.RevokeSessionAsync(session.SessionId, _time.GetUtcNow());
+
+        Assert.Equal(SessionCheckResult.Valid, await _service.CheckAsync(Principal("alice", session.SessionId)));
+
+        _time.Advance(_options.MaxSnapshotStaleness + TimeSpan.FromSeconds(1));
+
+        Assert.True(_snapshots.IsStale);
+        Assert.Equal(SessionCheckResult.SessionRevoked, await _service.CheckAsync(Principal("alice", session.SessionId)));
+    }
+
+    [Fact]
+    public async Task Missing_session_id_is_rejected_only_when_required()
+    {
+        await _snapshots.RefreshAsync();
+        var principal = Principal("alice", sid: null);
+
+        Assert.Equal(SessionCheckResult.Valid, await _service.CheckAsync(principal));
+        _options.RequireSessionId = true;
+        Assert.Equal(SessionCheckResult.MissingSessionId, await _service.CheckAsync(principal));
+    }
+
+    [Fact]
+    public async Task Last_seen_is_throttled()
+    {
+        var session = await _service.StartSessionAsync("alice", null);
+        await _snapshots.RefreshAsync();
+
+        _time.Advance(TimeSpan.FromSeconds(10));
+        await _service.CheckAsync(Principal("alice", session.SessionId));
+        var firstSeen = (await _store.GetAsync(session.SessionId))!.LastSeen;
+        _time.Advance(TimeSpan.FromSeconds(10));
+        await _service.CheckAsync(Principal("alice", session.SessionId));
+        var throttled = (await _store.GetAsync(session.SessionId))!.LastSeen;
+        _time.Advance(_options.LastSeenUpdateInterval);
+        await _service.CheckAsync(Principal("alice", session.SessionId));
+        var updated = (await _store.GetAsync(session.SessionId))!.LastSeen;
+
+        Assert.Equal(session.IssuedAt.AddSeconds(10), firstSeen);
+        Assert.Equal(firstSeen, throttled);
+        Assert.Equal(_time.GetUtcNow(), updated);
+    }
+
+    [Fact]
+    public void Epoch_is_truncated_to_whole_seconds()
+    {
+        var epoch = RevocationEpoch.At("alice", new DateTimeOffset(2026, 1, 1, 0, 0, 7, 900, TimeSpan.Zero));
+
+        Assert.Equal(new DateTimeOffset(2026, 1, 1, 0, 0, 7, TimeSpan.Zero), epoch.NotBefore);
+        Assert.False(epoch.Rejects(epoch.NotBefore));
+        Assert.True(epoch.Rejects(epoch.NotBefore.AddTicks(-1)));
+    }
+
+    [Fact]
+    public void Options_validation_rejects_staleness_below_refresh_interval()
+    {
+        var options = new SessionRevocationOptions { SnapshotRefreshInterval = TimeSpan.FromMinutes(1), MaxSnapshotStaleness = TimeSpan.FromSeconds(10) };
+
+        Assert.Throws<InvalidOperationException>(options.Validate);
+    }
+
+    public void Dispose() => _snapshots.Dispose();
+
+    private static ClaimsPrincipal Principal(string user, string? sid, params Claim[] extra)
+    {
+        var claims = new List<Claim> { new(ClaimTypes.NameIdentifier, user) };
+        if (sid is not null)
+        {
+            claims.Add(new Claim("sid", sid));
+        }
+
+        claims.AddRange(extra);
+        return new ClaimsPrincipal(new ClaimsIdentity(claims, "test"));
+    }
+
+    private sealed class RecordingObserver : IRevocationObserver
+    {
+        public List<RevocationEvent> Events { get; } = [];
+
+        public Task OnRevokedAsync(RevocationEvent revocation, CancellationToken cancellationToken = default)
+        {
+            Events.Add(revocation);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class ThrowingObserver : IRevocationObserver
+    {
+        public Task OnRevokedAsync(RevocationEvent revocation, CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("audit sink down");
+    }
+}
