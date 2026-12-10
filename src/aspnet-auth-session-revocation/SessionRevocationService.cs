@@ -38,6 +38,7 @@ public sealed partial class SessionRevocationService
     private readonly SessionRevocationOptions _options;
     private readonly ILogger<SessionRevocationService> _logger;
     private readonly ConcurrentDictionary<string, DateTimeOffset> _lastTouched = new(StringComparer.Ordinal);
+    private static readonly TimeSpan ObserverTimeout = TimeSpan.FromSeconds(10);
     private DateTimeOffset _lastTouchSweep;
 
     /// <summary>Initializes a new instance of the <see cref="SessionRevocationService"/> class.</summary>
@@ -221,8 +222,9 @@ public sealed partial class SessionRevocationService
         var changed = await _store.RevokeSessionAsync(sessionId, now, cancellationToken).ConfigureAwait(false);
         if (changed)
         {
-            var session = await _registry.GetAsync(sessionId, cancellationToken).ConfigureAwait(false);
-            await PublishAsync(new RevocationEvent(RevocationKind.Session, session?.UserId, [sessionId], actor, reason, now), cancellationToken).ConfigureAwait(false);
+            // The revocation is durable now; the caller's cancellation must not skip the snapshot refresh and audit.
+            var session = await _registry.GetAsync(sessionId, CancellationToken.None).ConfigureAwait(false);
+            await PublishAsync(new RevocationEvent(RevocationKind.Session, session?.UserId, [sessionId], actor, reason, now), CancellationToken.None).ConfigureAwait(false);
         }
 
         return changed;
@@ -287,11 +289,13 @@ public sealed partial class SessionRevocationService
 
     private async Task PublishAsync(RevocationEvent revocation, CancellationToken cancellationToken)
     {
+        // Runs after the revocation is persisted, so the caller's token is deliberately not used here:
+        // the snapshot refresh and the audit must complete even if the caller has gone away.
         LogRevoked(_logger, revocation.Kind, revocation.UserId, revocation.SessionIds.Count, revocation.Actor, revocation.Reason);
 
         try
         {
-            await _snapshots.RefreshAsync(cancellationToken).ConfigureAwait(false);
+            await _snapshots.RefreshAsync(CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -300,11 +304,13 @@ public sealed partial class SessionRevocationService
 
         foreach (var observer in _observers)
         {
+            // Each observer gets its own budget so one hung observer cannot starve the others.
+            using var timeout = new CancellationTokenSource(ObserverTimeout, _time);
             try
             {
-                await observer.OnRevokedAsync(revocation, cancellationToken).ConfigureAwait(false);
+                await observer.OnRevokedAsync(revocation, timeout.Token).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex)
             {
                 LogObserverFailed(_logger, observer.GetType().Name, ex);
             }
