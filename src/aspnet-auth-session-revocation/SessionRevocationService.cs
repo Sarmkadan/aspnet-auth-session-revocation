@@ -80,20 +80,39 @@ public sealed partial class SessionRevocationService
         return session;
     }
 
-    /// <summary>Gets the user id of a principal (configured claim type, then <c>sub</c>).</summary>
+    /// <summary>
+    /// Gets the user id of a principal (configured claim type, then <c>sub</c>). Null or blank claim values are
+    /// treated as absent; returns <c>null</c> when neither claim has a non-blank value.
+    /// </summary>
     /// <param name="principal">The principal.</param>
     public string? GetUserId(ClaimsPrincipal principal)
     {
         ArgumentNullException.ThrowIfNull(principal);
-        return principal.FindFirst(_options.UserIdClaimType)?.Value ?? principal.FindFirst("sub")?.Value;
+        return FirstNonBlankClaim(principal, _options.UserIdClaimType) ?? FirstNonBlankClaim(principal, "sub");
     }
 
-    /// <summary>Gets the session id of a principal (configured claim type, then <see cref="ClaimTypes.Sid"/>).</summary>
+    /// <summary>
+    /// Gets the session id of a principal (configured claim type, then <see cref="ClaimTypes.Sid"/>). Null or blank
+    /// claim values are treated as absent; returns <c>null</c> when neither claim has a non-blank value.
+    /// </summary>
     /// <param name="principal">The principal.</param>
     public string? GetSessionId(ClaimsPrincipal principal)
     {
         ArgumentNullException.ThrowIfNull(principal);
-        return principal.FindFirst(_options.SessionIdClaimType)?.Value ?? principal.FindFirst(ClaimTypes.Sid)?.Value;
+        return FirstNonBlankClaim(principal, _options.SessionIdClaimType) ?? FirstNonBlankClaim(principal, ClaimTypes.Sid);
+    }
+
+    private static string? FirstNonBlankClaim(ClaimsPrincipal principal, string claimType)
+    {
+        foreach (var claim in principal.FindAll(claimType))
+        {
+            if (!string.IsNullOrWhiteSpace(claim.Value))
+            {
+                return claim.Value;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
