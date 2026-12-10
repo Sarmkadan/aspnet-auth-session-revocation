@@ -38,6 +38,7 @@ public sealed partial class SessionRevocationService
     private readonly SessionRevocationOptions _options;
     private readonly ILogger<SessionRevocationService> _logger;
     private readonly ConcurrentDictionary<string, DateTimeOffset> _lastTouched = new(StringComparer.Ordinal);
+    private DateTimeOffset _lastTouchSweep;
 
     /// <summary>Initializes a new instance of the <see cref="SessionRevocationService"/> class.</summary>
     /// <param name="registry">Session registry.</param>
@@ -147,6 +148,7 @@ public sealed partial class SessionRevocationService
     {
         ArgumentException.ThrowIfNullOrEmpty(sessionId);
         var now = _time.GetUtcNow();
+        _lastTouched.TryRemove(sessionId, out _);
         var changed = await _store.RevokeSessionAsync(sessionId, now, cancellationToken).ConfigureAwait(false);
         if (changed)
         {
@@ -204,6 +206,7 @@ public sealed partial class SessionRevocationService
                 continue;
             }
 
+            _lastTouched.TryRemove(session.SessionId, out _);
             if (await _store.RevokeSessionAsync(session.SessionId, now, cancellationToken).ConfigureAwait(false))
             {
                 revoked.Add(session.SessionId);
@@ -242,6 +245,7 @@ public sealed partial class SessionRevocationService
     private async Task TouchAsync(string sid, CancellationToken cancellationToken)
     {
         var now = _time.GetUtcNow();
+        EvictExpiredTouches(now);
         if (_lastTouched.TryGetValue(sid, out var last) && now - last < _options.LastSeenUpdateInterval)
         {
             return;
@@ -250,6 +254,31 @@ public sealed partial class SessionRevocationService
         _lastTouched[sid] = now;
         await _registry.TouchAsync(sid, now, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// Removes throttle entries that no longer suppress a write. Runs at most once per
+    /// <see cref="SessionRevocationOptions.LastSeenUpdateInterval"/>, so the cache holds only sessions
+    /// touched within the last interval.
+    /// </summary>
+    private void EvictExpiredTouches(DateTimeOffset now)
+    {
+        var interval = _options.LastSeenUpdateInterval;
+        if (now - _lastTouchSweep < interval)
+        {
+            return;
+        }
+
+        _lastTouchSweep = now;
+        foreach (var entry in _lastTouched)
+        {
+            if (now - entry.Value >= interval)
+            {
+                _lastTouched.TryRemove(entry);
+            }
+        }
+    }
+
+    internal int TouchCacheCount => _lastTouched.Count;
 
     private static DateTimeOffset? ReadIssuedAt(ClaimsPrincipal principal)
     {

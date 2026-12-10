@@ -152,6 +152,73 @@ public sealed class SessionRevocationServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Throttle_cache_drops_entries_older_than_the_interval()
+    {
+        await _snapshots.RefreshAsync();
+        for (var i = 0; i < 50; i++)
+        {
+            var session = await _service.StartSessionAsync("alice", null);
+            await _service.CheckAsync(Principal("alice", session.SessionId));
+        }
+
+        Assert.Equal(50, _service.TouchCacheCount);
+
+        _time.Advance(_options.LastSeenUpdateInterval);
+        for (var i = 0; i < 5; i++)
+        {
+            var session = await _service.StartSessionAsync("bob", null);
+            await _service.CheckAsync(Principal("bob", session.SessionId));
+        }
+
+        Assert.Equal(5, _service.TouchCacheCount);
+    }
+
+    [Fact]
+    public async Task Throttle_cache_keeps_entries_within_the_interval()
+    {
+        await _snapshots.RefreshAsync();
+        var half = TimeSpan.FromTicks(_options.LastSeenUpdateInterval.Ticks / 2);
+        var first = await _service.StartSessionAsync("alice", null);
+        await _service.CheckAsync(Principal("alice", first.SessionId));
+
+        _time.Advance(half);
+        var second = await _service.StartSessionAsync("alice", null);
+        await _service.CheckAsync(Principal("alice", second.SessionId));
+
+        _time.Advance(half);
+        var third = await _service.StartSessionAsync("alice", null);
+        await _service.CheckAsync(Principal("alice", third.SessionId));
+
+        Assert.Equal(2, _service.TouchCacheCount);
+    }
+
+    [Fact]
+    public async Task Revocation_removes_throttle_entries()
+    {
+        await _snapshots.RefreshAsync();
+        var sessions = new List<SessionInfo>();
+        for (var i = 0; i < 10; i++)
+        {
+            var session = await _service.StartSessionAsync("alice", null);
+            sessions.Add(session);
+            await _service.CheckAsync(Principal("alice", session.SessionId));
+        }
+
+        var bob = await _service.StartSessionAsync("bob", null);
+        await _service.CheckAsync(Principal("bob", bob.SessionId));
+        Assert.Equal(11, _service.TouchCacheCount);
+
+        await _service.RevokeSessionAsync(sessions[0].SessionId);
+        Assert.Equal(10, _service.TouchCacheCount);
+
+        await _service.RevokeAllExceptAsync("alice", sessions[1].SessionId);
+        Assert.Equal(2, _service.TouchCacheCount);
+
+        await _service.RevokeUserAsync("alice");
+        Assert.Equal(1, _service.TouchCacheCount);
+    }
+
+    [Fact]
     public void Epoch_is_truncated_to_whole_seconds()
     {
         var epoch = RevocationEpoch.At("alice", new DateTimeOffset(2026, 1, 1, 0, 0, 7, 900, TimeSpan.Zero));
