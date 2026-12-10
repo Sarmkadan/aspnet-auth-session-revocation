@@ -29,16 +29,34 @@ public sealed class SqliteSessionStore : ISessionRegistry, IRevocationStore, IDi
         """;
 
     private readonly string _connectionString;
+    private readonly bool _inMemory;
     private readonly SemaphoreSlim _initLock = new(1, 1);
+    private SqliteConnection? _keepAlive;
     private volatile bool _initialized;
 
     /// <summary>Initializes a new instance of the <see cref="SqliteSessionStore"/> class.</summary>
-    /// <param name="connectionString">SQLite connection string, for example <c>Data Source=sessions.db</c>.</param>
+    /// <param name="connectionString">SQLite connection string, for example <c>Data Source=sessions.db</c>. An in-memory database
+    /// (<c>:memory:</c>, empty <c>Data Source</c>, or <c>Mode=Memory</c> without <c>Cache=Shared</c>) is replaced by a unique
+    /// shared-cache database owned by this instance, so each store is isolated and all its connections see the same data.</param>
     public SqliteSessionStore(string connectionString)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
-        _connectionString = connectionString;
+        var builder = new SqliteConnectionStringBuilder(connectionString);
+        if (IsPrivateInMemory(builder))
+        {
+            builder.DataSource = $"session-revocation-{Guid.NewGuid():N}";
+            builder.Mode = SqliteOpenMode.Memory;
+            builder.Cache = SqliteCacheMode.Shared;
+        }
+
+        _inMemory = builder.Mode == SqliteOpenMode.Memory || IsMemoryDataSource(builder.DataSource);
+        _connectionString = _inMemory ? builder.ConnectionString : connectionString;
     }
+
+    private static bool IsMemoryDataSource(string dataSource) => dataSource is "" or ":memory:";
+
+    private static bool IsPrivateInMemory(SqliteConnectionStringBuilder builder) =>
+        IsMemoryDataSource(builder.DataSource) || (builder.Mode == SqliteOpenMode.Memory && builder.Cache != SqliteCacheMode.Shared);
 
     /// <inheritdoc />
     public async Task RegisterAsync(SessionInfo session, CancellationToken cancellationToken = default)
@@ -211,6 +229,13 @@ public sealed class SqliteSessionStore : ISessionRegistry, IRevocationStore, IDi
                 {
                     if (!_initialized)
                     {
+                        if (_inMemory && _keepAlive is null)
+                        {
+                            var keepAlive = new SqliteConnection(_connectionString);
+                            await keepAlive.OpenAsync(cancellationToken).ConfigureAwait(false);
+                            _keepAlive = keepAlive;
+                        }
+
                         await using var cmd = connection.CreateCommand();
                         cmd.CommandText = Schema;
                         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -233,5 +258,9 @@ public sealed class SqliteSessionStore : ISessionRegistry, IRevocationStore, IDi
     }
 
     /// <inheritdoc />
-    public void Dispose() => _initLock.Dispose();
+    public void Dispose()
+    {
+        _keepAlive?.Dispose();
+        _initLock.Dispose();
+    }
 }
