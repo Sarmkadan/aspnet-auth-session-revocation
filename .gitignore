@@ -30,3 +30,4 @@ packages/
 Thumbs.db
 
 BenchmarkDotNet.Artifacts/
+.aider*
