@@ -330,12 +330,22 @@ public sealed partial class SessionRevocationService
 
     internal int TouchCacheCount => _lastTouched.Count;
 
-    private static DateTimeOffset? ReadIssuedAt(ClaimsPrincipal principal)
+    internal static DateTimeOffset? ReadIssuedAt(ClaimsPrincipal principal)
     {
         var iat = principal.FindFirst("iat")?.Value;
-        return long.TryParse(iat, NumberStyles.Integer, CultureInfo.InvariantCulture, out var seconds)
-            ? DateTimeOffset.FromUnixTimeSeconds(seconds)
-            : null;
+        if (!decimal.TryParse(iat, NumberStyles.Float, CultureInfo.InvariantCulture, out var value))
+        {
+            return null;
+        }
+
+        // RFC 7519 NumericDate may be fractional; truncate to whole seconds.
+        var seconds = Math.Floor(value);
+        if (seconds < -62135596800m || seconds > 253402300799m)
+        {
+            return null;
+        }
+
+        return DateTimeOffset.FromUnixTimeSeconds((long)seconds);
     }
 
     private static string? Truncate(string? value, int max) =>
