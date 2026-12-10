@@ -1,0 +1,276 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Security.Claims;
+using System.Security.Cryptography;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace AspNetAuthSessionRevocation;
+
+/// <summary>
+/// Result of validating a principal against the revocation state.
+/// </summary>
+public enum SessionCheckResult
+{
+    /// <summary>The principal is valid.</summary>
+    Valid,
+
+    /// <summary>The principal carries no session id and <see cref="SessionRevocationOptions.RequireSessionId"/> is set.</summary>
+    MissingSessionId,
+
+    /// <summary>The session was revoked.</summary>
+    SessionRevoked,
+
+    /// <summary>The credential was issued before the user's revocation epoch.</summary>
+    EpochRevoked,
+}
+
+/// <summary>
+/// Starts sessions, validates principals and performs revocations with auditing.
+/// </summary>
+public sealed partial class SessionRevocationService
+{
+    private readonly ISessionRegistry _registry;
+    private readonly IRevocationStore _store;
+    private readonly RevocationSnapshotProvider _snapshots;
+    private readonly IEnumerable<IRevocationObserver> _observers;
+    private readonly TimeProvider _time;
+    private readonly SessionRevocationOptions _options;
+    private readonly ILogger<SessionRevocationService> _logger;
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _lastTouched = new(StringComparer.Ordinal);
+
+    /// <summary>Initializes a new instance of the <see cref="SessionRevocationService"/> class.</summary>
+    /// <param name="registry">Session registry.</param>
+    /// <param name="store">Revocation store.</param>
+    /// <param name="snapshots">Snapshot provider.</param>
+    /// <param name="observers">Audit observers.</param>
+    /// <param name="time">Time provider.</param>
+    /// <param name="options">Options.</param>
+    /// <param name="logger">Logger.</param>
+    public SessionRevocationService(
+        ISessionRegistry registry,
+        IRevocationStore store,
+        RevocationSnapshotProvider snapshots,
+        IEnumerable<IRevocationObserver> observers,
+        TimeProvider time,
+        IOptions<SessionRevocationOptions> options,
+        ILogger<SessionRevocationService> logger)
+    {
+        _registry = registry;
+        _store = store;
+        _snapshots = snapshots;
+        _observers = observers;
+        _time = time;
+        _options = options.Value;
+        _logger = logger;
+    }
+
+    /// <summary>Starts and registers a new session. Put <see cref="SessionInfo.SessionId"/> into the <c>sid</c> claim.</summary>
+    /// <param name="userId">The user id.</param>
+    /// <param name="device">Device description, for example the User-Agent.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    public async Task<SessionInfo> StartSessionAsync(string userId, string? device, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(userId);
+        var now = _time.GetUtcNow();
+        var sid = Base64UrlEncode(RandomNumberGenerator.GetBytes(16));
+        var session = new SessionInfo(sid, userId, Truncate(device, 256), now, now);
+        await _registry.RegisterAsync(session, cancellationToken).ConfigureAwait(false);
+        return session;
+    }
+
+    /// <summary>Gets the user id of a principal (configured claim type, then <c>sub</c>).</summary>
+    /// <param name="principal">The principal.</param>
+    public string? GetUserId(ClaimsPrincipal principal)
+    {
+        ArgumentNullException.ThrowIfNull(principal);
+        return principal.FindFirst(_options.UserIdClaimType)?.Value ?? principal.FindFirst("sub")?.Value;
+    }
+
+    /// <summary>Gets the session id of a principal (configured claim type, then <see cref="ClaimTypes.Sid"/>).</summary>
+    /// <param name="principal">The principal.</param>
+    public string? GetSessionId(ClaimsPrincipal principal)
+    {
+        ArgumentNullException.ThrowIfNull(principal);
+        return principal.FindFirst(_options.SessionIdClaimType)?.Value ?? principal.FindFirst(ClaimTypes.Sid)?.Value;
+    }
+
+    /// <summary>
+    /// Validates a principal. Uses the snapshot on the hot path; the store is queried only on a filter hit
+    /// or when the snapshot is stale.
+    /// </summary>
+    /// <param name="principal">The authenticated principal.</param>
+    /// <param name="issuedAt">Issue time of the credential, if known. Falls back to the <c>iat</c> claim.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    public async Task<SessionCheckResult> CheckAsync(ClaimsPrincipal principal, DateTimeOffset? issuedAt = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(principal);
+        var userId = GetUserId(principal);
+        var sid = GetSessionId(principal);
+        issuedAt ??= ReadIssuedAt(principal);
+        var stale = _snapshots.IsStale;
+        var snapshot = _snapshots.Current;
+
+        if (userId is not null && issuedAt is not null)
+        {
+            var epoch = stale
+                ? await _store.GetEpochAsync(userId, cancellationToken).ConfigureAwait(false)
+                : snapshot.GetEpoch(userId);
+            if (epoch is not null && epoch.Rejects(issuedAt.Value))
+            {
+                return SessionCheckResult.EpochRevoked;
+            }
+        }
+
+        if (sid is null)
+        {
+            return _options.RequireSessionId ? SessionCheckResult.MissingSessionId : SessionCheckResult.Valid;
+        }
+
+        if ((stale || snapshot.MightBeRevoked(sid))
+            && await _store.IsSessionRevokedAsync(sid, cancellationToken).ConfigureAwait(false))
+        {
+            return SessionCheckResult.SessionRevoked;
+        }
+
+        await TouchAsync(sid, cancellationToken).ConfigureAwait(false);
+        return SessionCheckResult.Valid;
+    }
+
+    /// <summary>Revokes a single session.</summary>
+    /// <param name="sessionId">The session id.</param>
+    /// <param name="actor">Who revokes.</param>
+    /// <param name="reason">Why.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns><c>true</c> when the session was active before.</returns>
+    public async Task<bool> RevokeSessionAsync(string sessionId, string? actor = null, string? reason = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(sessionId);
+        var now = _time.GetUtcNow();
+        var changed = await _store.RevokeSessionAsync(sessionId, now, cancellationToken).ConfigureAwait(false);
+        if (changed)
+        {
+            var session = await _registry.GetAsync(sessionId, cancellationToken).ConfigureAwait(false);
+            await PublishAsync(new RevocationEvent(RevocationKind.Session, session?.UserId, [sessionId], actor, reason, now), cancellationToken).ConfigureAwait(false);
+        }
+
+        return changed;
+    }
+
+    /// <summary>Revokes all active sessions of a user except <paramref name="keepSessionId"/>.</summary>
+    /// <param name="userId">The user id.</param>
+    /// <param name="keepSessionId">Session to keep (usually the current one).</param>
+    /// <param name="actor">Who revokes.</param>
+    /// <param name="reason">Why.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>Number of sessions revoked.</returns>
+    public async Task<int> RevokeAllExceptAsync(string userId, string keepSessionId, string? actor = null, string? reason = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(userId);
+        ArgumentException.ThrowIfNullOrEmpty(keepSessionId);
+        var now = _time.GetUtcNow();
+        var revoked = await RevokeListedAsync(userId, keepSessionId, now, cancellationToken).ConfigureAwait(false);
+        await PublishAsync(new RevocationEvent(RevocationKind.AllExceptCurrent, userId, revoked, actor, reason, now), cancellationToken).ConfigureAwait(false);
+        return revoked.Count;
+    }
+
+    /// <summary>
+    /// Revokes every session of a user and stamps a new epoch, which also kills credentials that carry no
+    /// session id or were never registered (password change, compromised account).
+    /// </summary>
+    /// <param name="userId">The user id.</param>
+    /// <param name="actor">Who revokes.</param>
+    /// <param name="reason">Why.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>Number of registered sessions revoked.</returns>
+    public async Task<int> RevokeUserAsync(string userId, string? actor = null, string? reason = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(userId);
+        var now = _time.GetUtcNow();
+        await _store.SetEpochAsync(RevocationEpoch.At(userId, now), cancellationToken).ConfigureAwait(false);
+        var revoked = await RevokeListedAsync(userId, null, now, cancellationToken).ConfigureAwait(false);
+        await PublishAsync(new RevocationEvent(RevocationKind.User, userId, revoked, actor, reason, now), cancellationToken).ConfigureAwait(false);
+        return revoked.Count;
+    }
+
+    private async Task<IReadOnlyList<string>> RevokeListedAsync(string userId, string? keep, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var sessions = await _registry.ListByUserAsync(userId, false, cancellationToken).ConfigureAwait(false);
+        var revoked = new List<string>();
+        foreach (var session in sessions)
+        {
+            if (string.Equals(session.SessionId, keep, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (await _store.RevokeSessionAsync(session.SessionId, now, cancellationToken).ConfigureAwait(false))
+            {
+                revoked.Add(session.SessionId);
+            }
+        }
+
+        return revoked;
+    }
+
+    private async Task PublishAsync(RevocationEvent revocation, CancellationToken cancellationToken)
+    {
+        LogRevoked(_logger, revocation.Kind, revocation.UserId, revocation.SessionIds.Count, revocation.Actor, revocation.Reason);
+
+        try
+        {
+            await _snapshots.RefreshAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            LogSnapshotRefreshFailed(_logger, ex);
+        }
+
+        foreach (var observer in _observers)
+        {
+            try
+            {
+                await observer.OnRevokedAsync(revocation, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                LogObserverFailed(_logger, observer.GetType().Name, ex);
+            }
+        }
+    }
+
+    private async Task TouchAsync(string sid, CancellationToken cancellationToken)
+    {
+        var now = _time.GetUtcNow();
+        if (_lastTouched.TryGetValue(sid, out var last) && now - last < _options.LastSeenUpdateInterval)
+        {
+            return;
+        }
+
+        _lastTouched[sid] = now;
+        await _registry.TouchAsync(sid, now, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static DateTimeOffset? ReadIssuedAt(ClaimsPrincipal principal)
+    {
+        var iat = principal.FindFirst("iat")?.Value;
+        return long.TryParse(iat, NumberStyles.Integer, CultureInfo.InvariantCulture, out var seconds)
+            ? DateTimeOffset.FromUnixTimeSeconds(seconds)
+            : null;
+    }
+
+    private static string? Truncate(string? value, int max) =>
+        value is null || value.Length <= max ? value : value[..max];
+
+    private static string Base64UrlEncode(byte[] bytes) =>
+        Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    [LoggerMessage(EventId = 2001, Level = LogLevel.Information, Message = "Session revocation {Kind}: user {UserId}, {Count} sessions, actor {Actor}, reason {Reason}")]
+    private static partial void LogRevoked(ILogger logger, RevocationKind kind, string? userId, int count, string? actor, string? reason);
+
+    [LoggerMessage(EventId = 2002, Level = LogLevel.Warning, Message = "Revocation observer {Observer} failed")]
+    private static partial void LogObserverFailed(ILogger logger, string observer, Exception exception);
+
+    [LoggerMessage(EventId = 2003, Level = LogLevel.Warning, Message = "Snapshot refresh after revocation failed")]
+    private static partial void LogSnapshotRefreshFailed(ILogger logger, Exception exception);
+}

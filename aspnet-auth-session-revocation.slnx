@@ -1,0 +1,13 @@
+<Solution>
+  <Folder Name="/src/" />
+  <Folder Name="/src/aspnet-auth-session-revocation/">
+    <Project Path="src/aspnet-auth-session-revocation/AspNetAuthSessionRevocation.csproj" />
+  </Folder>
+  <Folder Name="/tests/" />
+  <Folder Name="/tests/aspnet-auth-session-revocation.TestApp/">
+    <Project Path="tests/aspnet-auth-session-revocation.TestApp/AspNetAuthSessionRevocation.TestApp.csproj" />
+  </Folder>
+  <Folder Name="/tests/aspnet-auth-session-revocation.Tests/">
+    <Project Path="tests/aspnet-auth-session-revocation.Tests/AspNetAuthSessionRevocation.Tests.csproj" />
+  </Folder>
+</Solution>
