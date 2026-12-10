@@ -327,7 +327,20 @@ public sealed partial class SessionRevocationService
         }
 
         _lastTouched[sid] = now;
-        await _registry.TouchAsync(sid, now, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _registry.TouchAsync(sid, now, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // Last-seen is bookkeeping: a failed write must not fail an otherwise valid request. The throttle entry
+            // stays, so a failing registry is retried at most once per LastSeenUpdateInterval per session.
+            LogLastSeenUpdateFailed(_logger, ex);
+        }
     }
 
     /// <summary>
@@ -384,6 +397,9 @@ public sealed partial class SessionRevocationService
 
     [LoggerMessage(EventId = 2002, Level = LogLevel.Warning, Message = "Revocation observer {Observer} failed")]
     private static partial void LogObserverFailed(ILogger logger, string observer, Exception exception);
+
+    [LoggerMessage(EventId = 2004, Level = LogLevel.Warning, Message = "Updating last-seen for a session failed; the request continues")]
+    private static partial void LogLastSeenUpdateFailed(ILogger logger, Exception exception);
 
     [LoggerMessage(EventId = 2003, Level = LogLevel.Warning, Message = "Snapshot refresh after revocation failed")]
     private static partial void LogSnapshotRefreshFailed(ILogger logger, Exception exception);
