@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.JsonWebTokens;
 
@@ -13,8 +14,20 @@ namespace AspNetAuthSessionRevocation;
 /// </summary>
 internal sealed class JwtBearerRevocationSetup : IPostConfigureOptions<JwtBearerOptions>
 {
+    /// <exception cref="InvalidOperationException">
+    /// <c>JwtBearerOptions.EventsType</c> is set. The handler then ignores <see cref="JwtBearerOptions.Events"/>,
+    /// so the revocation check would never run.
+    /// </exception>
     public void PostConfigure(string? name, JwtBearerOptions options)
     {
+        if (options.EventsType is not null)
+        {
+            throw new InvalidOperationException(
+                "JwtBearerOptions.EventsType is not supported together with session revocation: the JWT bearer handler ignores " +
+                "JwtBearerOptions.Events in that case, so the revocation check would be skipped. Assign the custom events " +
+                "to JwtBearerOptions.Events instead.");
+        }
+
         options.Events ??= new JwtBearerEvents();
         var inner = options.Events.OnTokenValidated;
         options.Events.OnTokenValidated = async context =>
@@ -44,8 +57,20 @@ internal sealed class JwtBearerRevocationSetup : IPostConfigureOptions<JwtBearer
 /// </summary>
 internal sealed class CookieRevocationSetup : IPostConfigureOptions<CookieAuthenticationOptions>
 {
+    /// <exception cref="InvalidOperationException">
+    /// <c>CookieAuthenticationOptions.EventsType</c> is set. The handler then ignores
+    /// <see cref="CookieAuthenticationOptions.Events"/>, so the revocation check would never run.
+    /// </exception>
     public void PostConfigure(string? name, CookieAuthenticationOptions options)
     {
+        if (options.EventsType is not null)
+        {
+            throw new InvalidOperationException(
+                "CookieAuthenticationOptions.EventsType is not supported together with session revocation: the cookie handler " +
+                "ignores CookieAuthenticationOptions.Events in that case, so the revocation check would be skipped. Assign the " +
+                "custom events to CookieAuthenticationOptions.Events instead.");
+        }
+
         var events = options.Events;
         var innerValidate = events.OnValidatePrincipal;
         events.OnValidatePrincipal = async context =>
@@ -92,4 +117,31 @@ internal sealed class CookieRevocationSetup : IPostConfigureOptions<CookieAuthen
             identity.AddClaim(new Claim(options.SessionIdClaimType, session.SessionId));
         };
     }
+}
+
+/// <summary>
+/// Resolves the options of every JWT bearer and cookie scheme at host start, so an <c>EventsType</c> conflict
+/// fails startup instead of surfacing as authentication failures on the first request.
+/// </summary>
+internal sealed class RevocationHookConflictCheck(
+    IAuthenticationSchemeProvider schemes,
+    IOptionsMonitor<JwtBearerOptions> jwtOptions,
+    IOptionsMonitor<CookieAuthenticationOptions> cookieOptions) : IHostedService
+{
+    public async Task StartAsync(CancellationToken cancellationToken)
+    {
+        foreach (var scheme in await schemes.GetAllSchemesAsync().ConfigureAwait(false))
+        {
+            if (scheme.HandlerType == typeof(JwtBearerHandler))
+            {
+                _ = jwtOptions.Get(scheme.Name);
+            }
+            else if (scheme.HandlerType == typeof(CookieAuthenticationHandler))
+            {
+                _ = cookieOptions.Get(scheme.Name);
+            }
+        }
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 }

@@ -13,6 +13,8 @@ public sealed class RevocationAppFactory : WebApplicationFactory<Program>
 
     public Action<SessionRevocationOptions>? ConfigureRevocation { get; init; }
 
+    public Action<IServiceCollection>? ConfigureExtraServices { get; init; }
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment("Development");
@@ -23,6 +25,8 @@ public sealed class RevocationAppFactory : WebApplicationFactory<Program>
             {
                 services.Configure(ConfigureRevocation);
             }
+
+            ConfigureExtraServices?.Invoke(services);
         });
     }
 

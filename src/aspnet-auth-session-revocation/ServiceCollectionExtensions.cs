@@ -38,6 +38,7 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton<RevocationSnapshotProvider>();
         services.TryAddSingleton<SessionRevocationService>();
         services.AddHostedService<SnapshotRefreshService>();
+        services.AddHostedService<RevocationHookConflictCheck>();
 
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IPostConfigureOptions<Microsoft.AspNetCore.Authentication.JwtBearer.JwtBearerOptions>, JwtBearerRevocationSetup>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IPostConfigureOptions<Microsoft.AspNetCore.Authentication.Cookies.CookieAuthenticationOptions>, CookieRevocationSetup>());
