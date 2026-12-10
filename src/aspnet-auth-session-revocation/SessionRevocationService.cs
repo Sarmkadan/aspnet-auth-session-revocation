@@ -236,14 +236,18 @@ public sealed partial class SessionRevocationService
     /// <param name="actor">Who revokes.</param>
     /// <param name="reason">Why.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>Number of sessions revoked.</returns>
+    /// <returns>Number of sessions revoked. When it is 0 nothing changed, so no event is published and the snapshot is not reloaded.</returns>
     public async Task<int> RevokeAllExceptAsync(string userId, string keepSessionId, string? actor = null, string? reason = null, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(userId);
         ArgumentException.ThrowIfNullOrEmpty(keepSessionId);
         var now = _time.GetUtcNow();
         var revoked = await RevokeListedAsync(userId, keepSessionId, now, cancellationToken).ConfigureAwait(false);
-        await PublishAsync(new RevocationEvent(RevocationKind.AllExceptCurrent, userId, revoked, actor, reason, now), cancellationToken).ConfigureAwait(false);
+        if (revoked.Count > 0)
+        {
+            await PublishAsync(new RevocationEvent(RevocationKind.AllExceptCurrent, userId, revoked, actor, reason, now), cancellationToken).ConfigureAwait(false);
+        }
+
         return revoked.Count;
     }
 

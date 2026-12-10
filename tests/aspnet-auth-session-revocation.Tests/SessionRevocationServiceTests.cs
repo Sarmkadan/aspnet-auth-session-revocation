@@ -131,6 +131,46 @@ public sealed class SessionRevocationServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Revoke_all_except_with_no_other_sessions_publishes_nothing()
+    {
+        var session = await _service.StartSessionAsync("alice", null);
+
+        var count = await _service.RevokeAllExceptAsync("alice", session.SessionId);
+
+        Assert.Equal(0, count);
+        Assert.Empty(_observer.Events);
+    }
+
+    [Fact]
+    public async Task Revoke_all_except_with_no_other_sessions_does_not_reload_snapshot()
+    {
+        var session = await _service.StartSessionAsync("alice", null);
+        var counting = new CountingStore(_store);
+        var options = Options.Create(_options);
+        using var snapshots = new RevocationSnapshotProvider(counting, _time, options);
+        var service = new SessionRevocationService(_store, counting, snapshots, [_observer], _time, options, NullLogger<SessionRevocationService>.Instance);
+        var before = counting.LoadStateCalls;
+
+        await service.RevokeAllExceptAsync("alice", session.SessionId);
+        await service.RevokeAllExceptAsync("alice", session.SessionId);
+
+        Assert.Equal(before, counting.LoadStateCalls);
+    }
+
+    [Fact]
+    public async Task Second_revoke_all_except_is_a_noop()
+    {
+        var current = await _service.StartSessionAsync("alice", null);
+        await _service.StartSessionAsync("alice", null);
+        await _service.StartSessionAsync("alice", null);
+
+        Assert.Equal(2, await _service.RevokeAllExceptAsync("alice", current.SessionId));
+        Assert.Equal(0, await _service.RevokeAllExceptAsync("alice", current.SessionId));
+
+        Assert.Single(_observer.Events);
+    }
+
+    [Fact]
     public async Task Fresh_snapshot_hides_revocations_made_elsewhere_until_it_goes_stale()
     {
         var session = await _service.StartSessionAsync("alice", null);
