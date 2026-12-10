@@ -25,11 +25,8 @@ public static class ServiceCollectionExtensions
             optionsBuilder.Configure(configure);
         }
 
-        optionsBuilder.Validate(o =>
-        {
-            o.Validate();
-            return true;
-        });
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<SessionRevocationOptions>, SessionRevocationOptionsValidator>());
+        optionsBuilder.ValidateOnStart();
 
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton<InMemorySessionStore>();

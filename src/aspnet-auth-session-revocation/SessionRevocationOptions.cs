@@ -42,24 +42,10 @@ public sealed class SessionRevocationOptions
 
     internal void Validate()
     {
-        if (string.IsNullOrWhiteSpace(SessionIdClaimType) || string.IsNullOrWhiteSpace(UserIdClaimType))
+        var result = new SessionRevocationOptionsValidator().Validate(null, this);
+        if (result.Failed)
         {
-            throw new InvalidOperationException("Session and user id claim types must be set.");
-        }
-
-        if (SnapshotRefreshInterval <= TimeSpan.Zero)
-        {
-            throw new InvalidOperationException("SnapshotRefreshInterval must be positive.");
-        }
-
-        if (MaxSnapshotStaleness < SnapshotRefreshInterval)
-        {
-            throw new InvalidOperationException("MaxSnapshotStaleness must be at least SnapshotRefreshInterval.");
-        }
-
-        if (SnapshotFalsePositiveRate is <= 0 or >= 1)
-        {
-            throw new InvalidOperationException("SnapshotFalsePositiveRate must be between 0 and 1.");
+            throw new InvalidOperationException(string.Join(" ", result.Failures));
         }
     }
 }
