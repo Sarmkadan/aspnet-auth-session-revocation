@@ -128,6 +128,34 @@ public class IntegrationTests
     }
 
     [Fact]
+    public async Task Sid_less_token_minted_200ms_before_logout_everywhere_in_the_same_second_is_rejected()
+    {
+        await using var app = new RevocationAppFactory();
+        app.Time.Advance(TimeSpan.FromMilliseconds(300));
+        var legacy = app.CreateClient();
+        legacy.DefaultRequestHeaders.Authorization = new("Bearer", TestTokens.Create("alice", null, app.Time.GetUtcNow()));
+        Assert.Equal(HttpStatusCode.OK, (await legacy.GetAsync("/me")).StatusCode);
+
+        app.Time.Advance(TimeSpan.FromMilliseconds(200));
+        await app.Services.GetRequiredService<SessionRevocationService>().RevokeUserAsync("alice", reason: "logout-everywhere");
+
+        Assert.Equal(HttpStatusCode.Unauthorized, (await legacy.GetAsync("/me")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Sign_in_200ms_after_logout_everywhere_in_the_same_second_is_accepted()
+    {
+        await using var app = new RevocationAppFactory();
+        app.Time.Advance(TimeSpan.FromMilliseconds(500));
+        await app.Services.GetRequiredService<SessionRevocationService>().RevokeUserAsync("alice", reason: "logout-everywhere");
+        app.Time.Advance(TimeSpan.FromMilliseconds(200));
+
+        var fresh = await app.LoginJwtAsync("alice");
+
+        Assert.Equal(HttpStatusCode.OK, (await fresh.GetAsync("/me")).StatusCode);
+    }
+
+    [Fact]
     public async Task Cookie_sign_in_stamps_sid_and_revocation_rejects_cookie()
     {
         await using var app = new RevocationAppFactory();

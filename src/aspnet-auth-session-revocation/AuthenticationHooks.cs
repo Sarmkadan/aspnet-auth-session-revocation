@@ -29,7 +29,7 @@ internal sealed class JwtBearerRevocationSetup : IPostConfigureOptions<JwtBearer
                 ? new DateTimeOffset(DateTime.SpecifyKind(jwt.IssuedAt, DateTimeKind.Utc))
                 : null;
             var service = context.HttpContext.RequestServices.GetRequiredService<SessionRevocationService>();
-            var result = await service.CheckAsync(context.Principal, issuedAt, context.HttpContext.RequestAborted).ConfigureAwait(false);
+            var result = await service.CheckJwtAsync(context.Principal, issuedAt, context.HttpContext.RequestAborted).ConfigureAwait(false);
             if (result != SessionCheckResult.Valid)
             {
                 context.Fail($"Session rejected: {result}.");

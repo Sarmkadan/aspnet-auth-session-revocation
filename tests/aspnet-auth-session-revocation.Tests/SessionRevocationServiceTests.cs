@@ -219,13 +219,89 @@ public sealed class SessionRevocationServiceTests : IDisposable
     }
 
     [Fact]
-    public void Epoch_is_truncated_to_whole_seconds()
+    public void Epoch_keeps_sub_second_precision()
     {
         var epoch = RevocationEpoch.At("alice", new DateTimeOffset(2026, 1, 1, 0, 0, 7, 900, TimeSpan.Zero));
 
-        Assert.Equal(new DateTimeOffset(2026, 1, 1, 0, 0, 7, TimeSpan.Zero), epoch.NotBefore);
+        Assert.Equal(new DateTimeOffset(2026, 1, 1, 0, 0, 7, 900, TimeSpan.Zero), epoch.NotBefore);
         Assert.False(epoch.Rejects(epoch.NotBefore));
         Assert.True(epoch.Rejects(epoch.NotBefore.AddTicks(-1)));
+    }
+
+    [Fact]
+    public async Task Cookie_issued_200ms_before_revocation_in_the_same_second_is_rejected()
+    {
+        _time.Advance(TimeSpan.FromMilliseconds(300));
+        var issuedUtc = _time.GetUtcNow();
+        _time.Advance(TimeSpan.FromMilliseconds(200));
+        await _service.RevokeUserAsync("alice");
+
+        Assert.Equal(SessionCheckResult.EpochRevoked, await _service.CheckAsync(Principal("alice", null), issuedUtc));
+    }
+
+    [Fact]
+    public async Task Cookie_issued_200ms_after_revocation_in_the_same_second_is_valid()
+    {
+        _time.Advance(TimeSpan.FromMilliseconds(500));
+        await _service.RevokeUserAsync("alice");
+        _time.Advance(TimeSpan.FromMilliseconds(200));
+        var fresh = await _service.StartSessionAsync("alice", null);
+
+        Assert.Equal(SessionCheckResult.Valid, await _service.CheckAsync(Principal("alice", fresh.SessionId), _time.GetUtcNow()));
+    }
+
+    [Fact]
+    public async Task Cookie_issued_exactly_at_revocation_is_valid()
+    {
+        _time.Advance(TimeSpan.FromMilliseconds(500));
+        await _service.RevokeUserAsync("alice");
+
+        Assert.Equal(SessionCheckResult.Valid, await _service.CheckAsync(Principal("alice", null), _time.GetUtcNow()));
+    }
+
+    [Fact]
+    public async Task Token_without_sid_issued_200ms_before_revocation_in_the_same_second_is_rejected()
+    {
+        // Minted at .300 (iat 09:00:00), revoked at .500.
+        _time.Advance(TimeSpan.FromMilliseconds(500));
+        await _service.RevokeUserAsync("alice");
+
+        var iat = new DateTimeOffset(2026, 5, 1, 9, 0, 0, TimeSpan.Zero);
+        Assert.Equal(SessionCheckResult.EpochRevoked, await _service.CheckJwtAsync(Principal("alice", null), iat));
+    }
+
+    [Fact]
+    public async Task Token_with_sid_issued_before_revocation_in_the_same_second_is_rejected()
+    {
+        _time.Advance(TimeSpan.FromMilliseconds(300));
+        var early = await _service.StartSessionAsync("alice", null);
+        _time.Advance(TimeSpan.FromMilliseconds(200));
+        await _service.RevokeUserAsync("alice");
+
+        var iat = new DateTimeOffset(2026, 5, 1, 9, 0, 0, TimeSpan.Zero);
+        Assert.Equal(SessionCheckResult.EpochRevoked, await _service.CheckJwtAsync(Principal("alice", early.SessionId), iat));
+    }
+
+    [Fact]
+    public async Task Fresh_sign_in_200ms_after_revocation_in_the_same_second_is_valid()
+    {
+        _time.Advance(TimeSpan.FromMilliseconds(500));
+        await _service.RevokeUserAsync("alice");
+        _time.Advance(TimeSpan.FromMilliseconds(200));
+        var fresh = await _service.StartSessionAsync("alice", null);
+
+        var iat = new DateTimeOffset(2026, 5, 1, 9, 0, 0, TimeSpan.Zero);
+        Assert.Equal(SessionCheckResult.Valid, await _service.CheckJwtAsync(Principal("alice", fresh.SessionId), iat));
+    }
+
+    [Fact]
+    public async Task Token_from_an_earlier_second_is_rejected_and_from_a_later_second_is_valid()
+    {
+        _time.Advance(TimeSpan.FromMilliseconds(500));
+        await _service.RevokeUserAsync("alice");
+
+        Assert.Equal(SessionCheckResult.EpochRevoked, await _service.CheckJwtAsync(Principal("alice", null), new DateTimeOffset(2026, 5, 1, 8, 59, 59, TimeSpan.Zero)));
+        Assert.Equal(SessionCheckResult.Valid, await _service.CheckJwtAsync(Principal("alice", null), new DateTimeOffset(2026, 5, 1, 9, 0, 1, TimeSpan.Zero)));
     }
 
     [Fact]

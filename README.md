@@ -94,7 +94,7 @@ builder.Services.AddSingleton<IRevocationObserver, AuditTrail>();
 - Revocations made on a node are visible on that node immediately (the snapshot is rebuilt after each revocation).
 - Other nodes sharing the same store see them after at most `SnapshotRefreshInterval`.
 - If refreshes fail and the snapshot gets older than `MaxSnapshotStaleness`, checks go to the store directly instead of trusting old data.
-- Epochs are truncated to whole seconds to match the JWT `iat` claim, so a sign-in right after "logout everywhere" stays valid.
+- Epochs keep sub-second precision and cookies are compared against them exactly. JWT `iat` has whole-second precision, so a JWT issued in the same second as the epoch is accepted only when its `sid` session was registered at or after the epoch; a JWT without `sid` in that second is rejected.
 
 ## Roadmap
 

@@ -101,14 +101,36 @@ public sealed partial class SessionRevocationService
     /// or when the snapshot is stale.
     /// </summary>
     /// <param name="principal">The authenticated principal.</param>
-    /// <param name="issuedAt">Issue time of the credential, if known. Falls back to the <c>iat</c> claim.</param>
+    /// <param name="issuedAt">
+    /// Exact issue time of the credential, for example the cookie <c>IssuedUtc</c>; compared at full precision.
+    /// When <c>null</c>, the whole-second <c>iat</c> claim is used instead.
+    /// </param>
     /// <param name="cancellationToken">Cancellation token.</param>
     public async Task<SessionCheckResult> CheckAsync(ClaimsPrincipal principal, DateTimeOffset? issuedAt = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(principal);
+        return issuedAt is null
+            ? await CheckCoreAsync(principal, ReadIssuedAt(principal), issuedAtIsWholeSeconds: true, cancellationToken).ConfigureAwait(false)
+            : await CheckCoreAsync(principal, issuedAt, issuedAtIsWholeSeconds: false, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Validates a JWT principal whose issue time is the whole-second <c>iat</c> value. A credential in the same
+    /// second as the user's epoch is accepted only when its <c>sid</c> session was registered at or after the epoch.
+    /// </summary>
+    /// <param name="principal">The authenticated principal.</param>
+    /// <param name="iat">The <c>iat</c> value; its sub-second part is ignored.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    internal Task<SessionCheckResult> CheckJwtAsync(ClaimsPrincipal principal, DateTimeOffset? iat, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(principal);
+        return CheckCoreAsync(principal, iat ?? ReadIssuedAt(principal), issuedAtIsWholeSeconds: true, cancellationToken);
+    }
+
+    private async Task<SessionCheckResult> CheckCoreAsync(ClaimsPrincipal principal, DateTimeOffset? issuedAt, bool issuedAtIsWholeSeconds, CancellationToken cancellationToken)
+    {
         var userId = GetUserId(principal);
         var sid = GetSessionId(principal);
-        issuedAt ??= ReadIssuedAt(principal);
         var stale = _snapshots.IsStale;
         var snapshot = _snapshots.Current;
 
@@ -117,7 +139,7 @@ public sealed partial class SessionRevocationService
             var epoch = stale
                 ? await _store.GetEpochAsync(userId, cancellationToken).ConfigureAwait(false)
                 : snapshot.GetEpoch(userId);
-            if (epoch is not null && epoch.Rejects(issuedAt.Value))
+            if (epoch is not null && await IsEpochRejectedAsync(epoch, issuedAt.Value, issuedAtIsWholeSeconds, sid, cancellationToken).ConfigureAwait(false))
             {
                 return SessionCheckResult.EpochRevoked;
             }
@@ -136,6 +158,32 @@ public sealed partial class SessionRevocationService
 
         await TouchAsync(sid, cancellationToken).ConfigureAwait(false);
         return SessionCheckResult.Valid;
+    }
+
+    private async Task<bool> IsEpochRejectedAsync(RevocationEpoch epoch, DateTimeOffset issuedAt, bool issuedAtIsWholeSeconds, string? sid, CancellationToken cancellationToken)
+    {
+        if (!issuedAtIsWholeSeconds)
+        {
+            return epoch.Rejects(issuedAt);
+        }
+
+        switch (epoch.ClassifyIat(issuedAt))
+        {
+            case IatVerdict.Reject:
+                return true;
+            case IatVerdict.Accept:
+                return false;
+            default:
+                // Same second as the epoch: the iat cannot tell whether the credential came before or after it.
+                // Only a session that was registered at or after the epoch proves the credential is newer.
+                if (sid is null)
+                {
+                    return true;
+                }
+
+                var session = await _registry.GetAsync(sid, cancellationToken).ConfigureAwait(false);
+                return session is null || session.IssuedAt < epoch.NotBefore;
+        }
     }
 
     /// <summary>Revokes a single session.</summary>
