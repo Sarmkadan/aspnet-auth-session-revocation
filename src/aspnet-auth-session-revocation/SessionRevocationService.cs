@@ -134,12 +134,14 @@ public sealed partial class SessionRevocationService
         var stale = _snapshots.IsStale;
         var snapshot = _snapshots.Current;
 
-        if (userId is not null && issuedAt is not null)
+        if (userId is not null)
         {
             var epoch = stale
                 ? await _store.GetEpochAsync(userId, cancellationToken).ConfigureAwait(false)
                 : snapshot.GetEpoch(userId);
-            if (epoch is not null && await IsEpochRejectedAsync(epoch, issuedAt.Value, issuedAtIsWholeSeconds, sid, cancellationToken).ConfigureAwait(false))
+            // Without an issue time the credential cannot be proven newer than the epoch, so it is rejected.
+            if (epoch is not null
+                && (issuedAt is null || await IsEpochRejectedAsync(epoch, issuedAt.Value, issuedAtIsWholeSeconds, sid, cancellationToken).ConfigureAwait(false)))
             {
                 return SessionCheckResult.EpochRevoked;
             }

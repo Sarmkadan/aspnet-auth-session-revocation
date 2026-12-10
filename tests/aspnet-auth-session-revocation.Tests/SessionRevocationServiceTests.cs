@@ -87,6 +87,32 @@ public sealed class SessionRevocationServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Credential_without_issue_time_is_rejected_once_user_has_epoch()
+    {
+        await _service.RevokeUserAsync("alice");
+
+        Assert.Equal(SessionCheckResult.EpochRevoked, await _service.CheckAsync(Principal("alice", sid: null)));
+    }
+
+    [Fact]
+    public async Task Credential_without_issue_time_is_valid_when_user_has_no_epoch()
+    {
+        await _service.RevokeUserAsync("alice");
+
+        Assert.Equal(SessionCheckResult.Valid, await _service.CheckAsync(Principal("bob", sid: null)));
+    }
+
+    [Fact]
+    public async Task Stale_snapshot_also_rejects_credential_without_issue_time()
+    {
+        await _service.RevokeUserAsync("alice");
+        _time.Advance(_options.MaxSnapshotStaleness + TimeSpan.FromSeconds(1));
+
+        Assert.True(_snapshots.IsStale);
+        Assert.Equal(SessionCheckResult.EpochRevoked, await _service.CheckAsync(Principal("alice", sid: null)));
+    }
+
+    [Fact]
     public async Task Revoke_all_except_keeps_current_session()
     {
         var current = await _service.StartSessionAsync("alice", "laptop");

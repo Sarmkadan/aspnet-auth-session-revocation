@@ -95,6 +95,7 @@ builder.Services.AddSingleton<IRevocationObserver, AuditTrail>();
 - Other nodes sharing the same store see them after at most `SnapshotRefreshInterval`.
 - If refreshes fail and the snapshot gets older than `MaxSnapshotStaleness`, checks go to the store directly instead of trusting old data.
 - Epochs keep sub-second precision and cookies are compared against them exactly. JWT `iat` has whole-second precision, so a JWT issued in the same second as the epoch is accepted only when its `sid` session was registered at or after the epoch; a JWT without `sid` in that second is rejected.
+- Credentials without an issue time (no `iat` claim and no cookie `IssuedUtc`) are rejected once the user has an epoch, because they cannot be shown to be newer than it.
 
 ## Roadmap
 
