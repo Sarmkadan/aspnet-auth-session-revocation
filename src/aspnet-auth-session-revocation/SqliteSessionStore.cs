@@ -5,7 +5,9 @@ namespace AspNetAuthSessionRevocation;
 
 /// <summary>
 /// SQLite implementation of <see cref="ISessionRegistry"/> and <see cref="IRevocationStore"/>.
-/// The schema is created on first use. Timestamps are stored as Unix milliseconds.
+/// The schema is created on first use. File-backed stores switch the database to WAL journal mode so readers and a writer
+/// can run concurrently; every connection waits up to 5 seconds on a lock before failing with SQLITE_BUSY.
+/// Timestamps are stored as Unix milliseconds.
 /// </summary>
 public sealed class SqliteSessionStore : ISessionRegistry, IRevocationStore, IDisposable
 {
@@ -227,6 +229,12 @@ public sealed class SqliteSessionStore : ISessionRegistry, IRevocationStore, IDi
         try
         {
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using (var pragma = connection.CreateCommand())
+            {
+                pragma.CommandText = "PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;";
+                await pragma.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             if (!_initialized)
             {
                 await _initLock.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -242,7 +250,7 @@ public sealed class SqliteSessionStore : ISessionRegistry, IRevocationStore, IDi
                         }
 
                         await using var cmd = connection.CreateCommand();
-                        cmd.CommandText = Schema;
+                        cmd.CommandText = (_inMemory ? string.Empty : "PRAGMA journal_mode=WAL;\n") + Schema;
                         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                         _initialized = true;
                     }

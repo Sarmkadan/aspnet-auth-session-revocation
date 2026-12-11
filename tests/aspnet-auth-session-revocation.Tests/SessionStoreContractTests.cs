@@ -1,3 +1,5 @@
+using Microsoft.Data.Sqlite;
+
 namespace AspNetAuthSessionRevocation.Tests;
 
 public abstract class SessionStoreContractTests
@@ -167,11 +169,70 @@ public sealed class SqliteSessionStoreTests : SessionStoreContractTests, IDispos
         Assert.NotNull(await second.GetEpochAsync("alice"));
     }
 
+    [Fact]
+    public async Task Database_uses_wal_journal()
+    {
+        using var store = new SqliteSessionStore(ConnectionString);
+        await store.LoadStateAsync();
+
+        await using var raw = new SqliteConnection(ConnectionString);
+        await raw.OpenAsync();
+        await using var cmd = raw.CreateCommand();
+        cmd.CommandText = "PRAGMA journal_mode;";
+
+        Assert.Equal("wal", (string?)await cmd.ExecuteScalarAsync());
+    }
+
+    [Fact]
+    public async Task Two_store_instances_can_write_concurrently_without_busy_errors()
+    {
+        using var first = new SqliteSessionStore(ConnectionString);
+        using var second = new SqliteSessionStore(ConnectionString);
+        var stores = new[] { first, second };
+
+        var tasks = Enumerable.Range(0, 8).Select(task => Task.Run(async () =>
+        {
+            var store = stores[task % 2];
+            for (var i = 0; i < 200; i++)
+            {
+                var sid = $"t{task}-s{i}";
+                var at = DateTimeOffset.UnixEpoch.AddSeconds(i + 1);
+                await store.RegisterAsync(new SessionInfo(sid, $"user{task}", null, at, at));
+                await store.TouchAsync(sid, at.AddSeconds(1));
+                await store.RevokeSessionAsync(sid, at);
+                await store.LoadStateAsync();
+            }
+        }));
+        await Task.WhenAll(tasks);
+
+        using var third = new SqliteSessionStore(ConnectionString);
+        var state = await third.LoadStateAsync();
+
+        var expected = Enumerable.Range(0, 8)
+            .SelectMany(task => Enumerable.Range(0, 200).Select(i => $"t{task}-s{i}"))
+            .Order();
+        Assert.Equal(expected, state.RevokedSessionIds.Order());
+    }
+
+    [Fact]
+    public async Task Memory_data_source_still_works()
+    {
+        using var store = new SqliteSessionStore("Data Source=:memory:");
+
+        await store.RegisterAsync(new SessionInfo("s1", "alice", null, DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch));
+        await store.RevokeSessionAsync("s1", DateTimeOffset.UnixEpoch.AddMinutes(1));
+
+        Assert.True((await store.GetAsync("s1"))!.IsRevoked);
+    }
+
     public void Dispose()
     {
-        if (File.Exists(_path))
+        foreach (var path in new[] { _path, _path + "-wal", _path + "-shm" })
         {
-            File.Delete(_path);
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
         }
     }
 }
