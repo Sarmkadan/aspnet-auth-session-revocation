@@ -24,6 +24,12 @@ public enum SessionCheckResult
 
     /// <summary>The credential was issued before the user's revocation epoch.</summary>
     EpochRevoked,
+
+    /// <summary>
+    /// The revocation store could not be read while the check needed it (the snapshot was stale or may hold the
+    /// session) and <see cref="SessionRevocationOptions.FailOpen"/> is <c>false</c>.
+    /// </summary>
+    StoreUnavailable,
 }
 
 /// <summary>
@@ -157,9 +163,22 @@ public sealed partial class SessionRevocationService
 
         if (userId is not null)
         {
-            var epoch = stale
-                ? await _store.GetEpochAsync(userId, cancellationToken).ConfigureAwait(false)
-                : snapshot.GetEpoch(userId);
+            RevocationEpoch? epoch;
+            if (stale)
+            {
+                var read = await TryReadStoreAsync(() => _store.GetEpochAsync(userId, cancellationToken)).ConfigureAwait(false);
+                if (!read.Succeeded && !_options.FailOpen)
+                {
+                    return SessionCheckResult.StoreUnavailable;
+                }
+
+                epoch = read.Value;
+            }
+            else
+            {
+                epoch = snapshot.GetEpoch(userId);
+            }
+
             // Without an issue time the credential cannot be proven newer than the epoch, so it is rejected.
             if (epoch is not null
                 && (issuedAt is null || await IsEpochRejectedAsync(epoch, issuedAt.Value, issuedAtIsWholeSeconds, sid, cancellationToken).ConfigureAwait(false)))
@@ -173,14 +192,39 @@ public sealed partial class SessionRevocationService
             return _options.RequireSessionId ? SessionCheckResult.MissingSessionId : SessionCheckResult.Valid;
         }
 
-        if ((stale || snapshot.MightBeRevoked(sid))
-            && await _store.IsSessionRevokedAsync(sid, cancellationToken).ConfigureAwait(false))
+        if (stale || snapshot.MightBeRevoked(sid))
         {
-            return SessionCheckResult.SessionRevoked;
+            var read = await TryReadStoreAsync(() => _store.IsSessionRevokedAsync(sid, cancellationToken)).ConfigureAwait(false);
+            if (!read.Succeeded && !_options.FailOpen)
+            {
+                return SessionCheckResult.StoreUnavailable;
+            }
+
+            if (read.Value)
+            {
+                return SessionCheckResult.SessionRevoked;
+            }
         }
 
         await TouchAsync(sid, cancellationToken).ConfigureAwait(false);
         return SessionCheckResult.Valid;
+    }
+
+    /// <summary>
+    /// Runs a store read made during a check. A failure is logged and reported as unsuccessful so the caller decides
+    /// between failing closed and failing open; cancellation always propagates.
+    /// </summary>
+    private async Task<(bool Succeeded, T? Value)> TryReadStoreAsync<T>(Func<Task<T>> read)
+    {
+        try
+        {
+            return (true, await read().ConfigureAwait(false));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            LogStoreReadFailed(_logger, ex);
+            return (false, default);
+        }
     }
 
     private async Task<bool> IsEpochRejectedAsync(RevocationEpoch epoch, DateTimeOffset issuedAt, bool issuedAtIsWholeSeconds, string? sid, CancellationToken cancellationToken)
@@ -436,4 +480,7 @@ public sealed partial class SessionRevocationService
 
     [LoggerMessage(EventId = 2003, Level = LogLevel.Warning, Message = "Snapshot refresh after revocation failed")]
     private static partial void LogSnapshotRefreshFailed(ILogger logger, Exception exception);
+
+    [LoggerMessage(EventId = 2005, Level = LogLevel.Warning, Message = "Revocation store read failed during a session check; the check fails closed unless FailOpen is set")]
+    private static partial void LogStoreReadFailed(ILogger logger, Exception exception);
 }

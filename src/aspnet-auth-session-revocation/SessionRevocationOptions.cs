@@ -28,6 +28,12 @@ public sealed class SessionRevocationOptions
     /// <summary>Gets or sets whether principals without a session id claim are rejected. Default <c>false</c>.</summary>
     public bool RequireSessionId { get; set; }
 
+    /// <summary>
+    /// Gets or sets whether a check whose store read fails treats the unread state as not revoked. Default <c>false</c>:
+    /// the check fails with <see cref="SessionCheckResult.StoreUnavailable"/>, which rejects the request.
+    /// </summary>
+    public bool FailOpen { get; set; }
+
     /// <summary>Gets or sets the minimum interval between last-seen writes for one session. Default 1 minute.</summary>
     public TimeSpan LastSeenUpdateInterval { get; set; } = TimeSpan.FromMinutes(1);
 
