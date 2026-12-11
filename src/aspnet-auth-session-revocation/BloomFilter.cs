@@ -15,9 +15,12 @@ internal sealed class BloomFilter
     public BloomFilter(int expectedItems, double falsePositiveRate)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(expectedItems);
-        if (falsePositiveRate is <= 0 or >= 1)
+        if (double.IsNaN(falsePositiveRate) || falsePositiveRate is <= 0 or >= 1)
         {
-            throw new ArgumentOutOfRangeException(nameof(falsePositiveRate));
+            throw new ArgumentOutOfRangeException(
+                nameof(falsePositiveRate),
+                falsePositiveRate,
+                "The false positive rate must be in the open interval (0, 1).");
         }
 
         var n = Math.Max(1, expectedItems);
