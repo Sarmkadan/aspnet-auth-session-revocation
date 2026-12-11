@@ -11,7 +11,7 @@ public sealed class RevocationSnapshotProvider : IDisposable
     private readonly TimeProvider _time;
     private readonly SessionRevocationOptions _options;
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
-    private volatile RevocationSnapshot _current = RevocationSnapshot.Empty;
+    private volatile Stamped? _current;
 
     /// <summary>Initializes a new instance of the <see cref="RevocationSnapshotProvider"/> class.</summary>
     /// <param name="store">The store.</param>
@@ -25,10 +25,13 @@ public sealed class RevocationSnapshotProvider : IDisposable
     }
 
     /// <summary>Gets the current snapshot.</summary>
-    public RevocationSnapshot Current => _current;
+    public RevocationSnapshot Current => _current?.Snapshot ?? RevocationSnapshot.Empty;
 
-    /// <summary>Gets a value indicating whether the current snapshot is older than the configured maximum staleness.</summary>
-    public bool IsStale => _current == RevocationSnapshot.Empty || _time.GetUtcNow() - _current.CreatedAt > _options.MaxSnapshotStaleness;
+    /// <summary>
+    /// Gets a value indicating whether the current snapshot is older than the configured maximum staleness.
+    /// Age is measured on the monotonic clock, so wall-clock jumps do not extend trust. Never refreshed means stale.
+    /// </summary>
+    public bool IsStale => _current is not { } current || _time.GetElapsedTime(current.StartedAt) > _options.MaxSnapshotStaleness;
 
     /// <summary>Rebuilds the snapshot from the store.</summary>
     /// <param name="cancellationToken">Cancellation token.</param>
@@ -38,9 +41,10 @@ public sealed class RevocationSnapshotProvider : IDisposable
         try
         {
             var startedAt = _time.GetUtcNow();
+            var startedTimestamp = _time.GetTimestamp();
             var state = await _store.LoadStateAsync(cancellationToken).ConfigureAwait(false);
             var snapshot = RevocationSnapshot.Build(state, startedAt, _options.SnapshotFalsePositiveRate);
-            _current = snapshot;
+            _current = new Stamped(snapshot, startedTimestamp);
             return snapshot;
         }
         finally
@@ -51,4 +55,7 @@ public sealed class RevocationSnapshotProvider : IDisposable
 
     /// <inheritdoc />
     public void Dispose() => _refreshLock.Dispose();
+
+    /// <summary>Pairs a snapshot with the monotonic timestamp taken before its state was loaded, so both are swapped together.</summary>
+    private sealed record Stamped(RevocationSnapshot Snapshot, long StartedAt);
 }
