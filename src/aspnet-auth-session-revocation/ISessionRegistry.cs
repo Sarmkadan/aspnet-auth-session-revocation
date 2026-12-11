@@ -5,7 +5,7 @@ namespace AspNetAuthSessionRevocation;
 /// </summary>
 public interface ISessionRegistry
 {
-    /// <summary>Registers a newly started session.</summary>
+    /// <summary>Registers a newly started session. Re-registering an existing id for the same user updates it; for a different user it throws <see cref="InvalidOperationException"/> and leaves the owner unchanged.</summary>
     /// <param name="session">The session.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     Task RegisterAsync(SessionInfo session, CancellationToken cancellationToken = default);

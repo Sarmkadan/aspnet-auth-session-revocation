@@ -17,6 +17,12 @@ public sealed class InMemorySessionStore : ISessionRegistry, IRevocationStore
         ArgumentNullException.ThrowIfNull(session);
         lock (_gate)
         {
+            if (_sessions.TryGetValue(session.SessionId, out var existing) &&
+                !string.Equals(existing.UserId, session.UserId, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("Session id already belongs to another user.");
+            }
+
             _sessions[session.SessionId] = session;
         }
 

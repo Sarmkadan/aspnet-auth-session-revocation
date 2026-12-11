@@ -67,15 +67,20 @@ public sealed class SqliteSessionStore : ISessionRegistry, IRevocationStore, IDi
         cmd.CommandText = """
             INSERT INTO sessions (session_id, user_id, device, issued_at, last_seen)
             VALUES ($sid, $uid, $device, $issued, $seen)
-            ON CONFLICT(session_id) DO UPDATE SET user_id = excluded.user_id, device = excluded.device,
-                issued_at = excluded.issued_at, last_seen = excluded.last_seen;
+            ON CONFLICT(session_id) DO UPDATE SET device = excluded.device,
+                issued_at = excluded.issued_at, last_seen = excluded.last_seen
+            WHERE sessions.user_id = excluded.user_id;
             """;
         cmd.Parameters.AddWithValue("$sid", session.SessionId);
         cmd.Parameters.AddWithValue("$uid", session.UserId);
         cmd.Parameters.AddWithValue("$device", (object?)session.Device ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$issued", session.IssuedAt.ToUnixTimeMilliseconds());
         cmd.Parameters.AddWithValue("$seen", session.LastSeen.ToUnixTimeMilliseconds());
-        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        var affected = await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        if (affected == 0)
+        {
+            throw new InvalidOperationException("Session id already belongs to another user.");
+        }
     }
 
     /// <inheritdoc />

@@ -23,6 +23,32 @@ public abstract class SessionStoreContractTests
     }
 
     [Fact]
+    public async Task Register_same_id_for_same_user_updates_device()
+    {
+        var (registry, _) = CreateStore();
+        await registry.RegisterAsync(new SessionInfo("s1", "alice", "Firefox", T0, T0));
+
+        await registry.RegisterAsync(new SessionInfo("s1", "alice", "Chrome", T0.AddMinutes(1), T0.AddMinutes(1)));
+
+        var session = await registry.GetAsync("s1");
+        Assert.Equal("alice", session!.UserId);
+        Assert.Equal("Chrome", session.Device);
+    }
+
+    [Fact]
+    public async Task Register_same_id_for_other_user_throws_and_keeps_owner()
+    {
+        var (registry, _) = CreateStore();
+        await registry.RegisterAsync(new SessionInfo("s1", "alice", null, T0, T0));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            registry.RegisterAsync(new SessionInfo("s1", "mallory", null, T0, T0)));
+
+        Assert.Equal("alice", (await registry.GetAsync("s1"))!.UserId);
+        Assert.Empty(await registry.ListByUserAsync("mallory"));
+    }
+
+    [Fact]
     public async Task List_by_user_is_newest_first_and_hides_revoked_by_default()
     {
         var (registry, store) = CreateStore();
