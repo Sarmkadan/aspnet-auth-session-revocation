@@ -63,15 +63,32 @@ public static class ServiceCollectionExtensions
     /// <summary>Replaces the session registry and revocation store with <see cref="SqliteSessionStore"/>.</summary>
     /// <param name="services">The service collection.</param>
     /// <param name="connectionString">SQLite connection string.</param>
+    /// <exception cref="ArgumentException"><paramref name="connectionString"/> is null, empty or white space.</exception>
     public static IServiceCollection AddSqliteSessionStore(this IServiceCollection services, string connectionString)
     {
         ArgumentNullException.ThrowIfNull(services);
-        var store = new SqliteSessionStore(connectionString);
+        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        return services.AddSqliteSessionStore(_ => connectionString);
+    }
+
+    /// <summary>
+    /// Replaces the session registry and revocation store with a single <see cref="SqliteSessionStore"/> created by the container.
+    /// The factory runs once, when the store is first resolved, so the connection string may come from registered services.
+    /// The store is a container singleton and is disposed when the service provider is disposed.
+    /// A later call replaces an earlier registration of the store instead of adding a second one.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="connectionStringFactory">Returns the SQLite connection string. Called at most once; the value is not validated here.</param>
+    public static IServiceCollection AddSqliteSessionStore(this IServiceCollection services, Func<IServiceProvider, string> connectionStringFactory)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(connectionStringFactory);
+        services.RemoveAll<SqliteSessionStore>();
         services.RemoveAll<ISessionRegistry>();
         services.RemoveAll<IRevocationStore>();
-        services.AddSingleton(store);
-        services.AddSingleton<ISessionRegistry>(store);
-        services.AddSingleton<IRevocationStore>(store);
+        services.AddSingleton(sp => new SqliteSessionStore(connectionStringFactory(sp)));
+        services.AddSingleton<ISessionRegistry>(sp => sp.GetRequiredService<SqliteSessionStore>());
+        services.AddSingleton<IRevocationStore>(sp => sp.GetRequiredService<SqliteSessionStore>());
         return services;
     }
 }
