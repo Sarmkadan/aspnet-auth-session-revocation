@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Authorization.Policy;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
@@ -41,6 +42,8 @@ public static class ServiceCollectionExtensions
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IPostConfigureOptions<Microsoft.AspNetCore.Authentication.Cookies.CookieAuthenticationOptions>, CookieRevocationSetup>());
 
         services.AddAuthorization();
+        services.Replace(ServiceDescriptor.Singleton<IAuthorizationMiddlewareResultHandler>(
+            sp => new SessionManagementCacheControlHandler(new AuthorizationMiddlewareResultHandler())));
         services.AddOptions<AuthorizationOptions>()
             .Configure<IOptions<SessionRevocationOptions>>((auth, revocation) =>
             {

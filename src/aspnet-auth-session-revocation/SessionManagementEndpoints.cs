@@ -35,7 +35,7 @@ public static class SessionManagementEndpoints
     {
         ArgumentNullException.ThrowIfNull(endpoints);
         var options = endpoints.ServiceProvider.GetRequiredService<IOptions<SessionRevocationOptions>>().Value;
-        var group = endpoints.MapGroup(prefix).RequireAuthorization(options.UserPolicyName);
+        var group = endpoints.MapGroup(prefix).RequireAuthorization(options.UserPolicyName).WithMetadata(new SessionManagementMarker());
 
         group.MapGet("/", ListMineAsync);
         group.MapDelete("/{sessionId}", RevokeMineAsync);
