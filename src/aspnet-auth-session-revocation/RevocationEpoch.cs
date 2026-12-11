@@ -41,13 +41,13 @@ public sealed record RevocationEpoch(string UserId, DateTimeOffset NotBefore)
             : IatVerdict.SameSecond;
     }
 
-    /// <summary>Creates an epoch that takes effect at <paramref name="now"/>, keeping its full precision.</summary>
+    /// <summary>Creates an epoch that takes effect at <paramref name="now"/>, keeping its full precision and normalising the offset to UTC.</summary>
     /// <param name="userId">The user.</param>
     /// <param name="now">The current time.</param>
     /// <exception cref="ArgumentException"><paramref name="userId"/> is null or empty.</exception>
     public static RevocationEpoch At(string userId, DateTimeOffset now)
     {
         ArgumentException.ThrowIfNullOrEmpty(userId);
-        return new RevocationEpoch(userId, now);
+        return new RevocationEpoch(userId, now.ToUniversalTime());
     }
 }
