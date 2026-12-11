@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Security.Claims;
 using System.Security.Cryptography;
+using System.Text;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -390,8 +391,36 @@ public sealed partial class SessionRevocationService
         return DateTimeOffset.FromUnixTimeSeconds((long)seconds);
     }
 
-    private static string? Truncate(string? value, int max) =>
-        value is null || value.Length <= max ? value : value[..max];
+    internal static string? Truncate(string? value, int max)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        var builder = new StringBuilder(value.Length);
+        foreach (var c in value)
+        {
+            if (!char.IsControl(c))
+            {
+                builder.Append(c);
+            }
+        }
+
+        var cleaned = builder.ToString().Trim();
+        if (cleaned.Length > max)
+        {
+            var length = max;
+            if (char.IsHighSurrogate(cleaned[length - 1]))
+            {
+                length--;
+            }
+
+            cleaned = cleaned[..length];
+        }
+
+        return cleaned.Length == 0 ? null : cleaned;
+    }
 
     private static string Base64UrlEncode(byte[] bytes) =>
         Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
