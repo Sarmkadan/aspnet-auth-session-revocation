@@ -18,17 +18,42 @@ public static class TestTokens
         new(Encoding.UTF8.GetBytes("test-signing-key-for-session-revocation-0123456789"));
 
     /// <summary>Creates a signed JWT.</summary>
-    public static string Create(string user, string? sessionId, DateTimeOffset issuedAt, string? role = null)
+    /// <param name="user">The <c>sub</c> claim value. Null omits the claim.</param>
+    /// <param name="sessionId">The session claim value. Null omits the claim.</param>
+    /// <param name="issuedAt">The <c>iat</c>/<c>nbf</c> time.</param>
+    /// <param name="role">The <c>role</c> claim value. Null omits the claim.</param>
+    /// <param name="sessionClaimName">The claim type that carries <paramref name="sessionId"/>.</param>
+    /// <param name="extraClaims">Additional claims merged after the defaults; keys replace defaults with the same name.</param>
+    public static string Create(
+        string? user,
+        string? sessionId,
+        DateTimeOffset issuedAt,
+        string? role = null,
+        string sessionClaimName = "sid",
+        IReadOnlyDictionary<string, object>? extraClaims = null)
     {
-        var claims = new Dictionary<string, object> { ["sub"] = user };
+        var claims = new Dictionary<string, object>();
+        if (user is not null)
+        {
+            claims["sub"] = user;
+        }
+
         if (sessionId is not null)
         {
-            claims["sid"] = sessionId;
+            claims[sessionClaimName] = sessionId;
         }
 
         if (role is not null)
         {
             claims["role"] = role;
+        }
+
+        if (extraClaims is not null)
+        {
+            foreach (var (key, value) in extraClaims)
+            {
+                claims[key] = value;
+            }
         }
 
         var descriptor = new SecurityTokenDescriptor

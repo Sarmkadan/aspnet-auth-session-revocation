@@ -52,6 +52,7 @@ app.MapGet("/cookie/me", (ClaimsPrincipal user) => Results.Text(user.FindFirst("
     .RequireAuthorization(p => p.AddAuthenticationSchemes(CookieAuthenticationDefaults.AuthenticationScheme).RequireAuthenticatedUser());
 
 app.MapSessionManagement();
+app.MapSessionManagement("/account/sessions");
 
 await app.RunAsync();
 
