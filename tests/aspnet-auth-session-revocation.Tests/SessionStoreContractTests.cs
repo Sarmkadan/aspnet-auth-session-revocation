@@ -129,6 +129,156 @@ public abstract class SessionStoreContractTests
         Assert.True(await store.IsSessionRevokedAsync("foreign"));
         Assert.Null(await registry.GetAsync("foreign"));
     }
+
+    public static TheoryData<string> OpaqueIdentifiers => new()
+    {
+        "'; DROP TABLE sessions;--",
+        "100%_match",
+        "a b\tc",
+        "Ünïcödé-Пользователь-用户",
+        "\U0001F600\U0001F680",
+        new string('x', 4000),
+        "user@example.com",
+    };
+
+    [Theory]
+    [MemberData(nameof(OpaqueIdentifiers))]
+    public async Task Identifiers_round_trip_exactly(string id)
+    {
+        var (registry, store) = CreateStore();
+        await registry.RegisterAsync(new SessionInfo("control", "other", null, T0, T0));
+        await registry.RegisterAsync(new SessionInfo(id, id, "device", T0, T0));
+
+        var session = await registry.GetAsync(id);
+        Assert.NotNull(session);
+        Assert.Equal(id, session.SessionId);
+        Assert.Equal(id, session.UserId);
+
+        var listed = await registry.ListByUserAsync(id);
+        Assert.Equal(id, Assert.Single(listed).SessionId);
+
+        Assert.True(await store.RevokeSessionAsync(id, T0.AddMinutes(1)));
+        Assert.False(await store.RevokeSessionAsync(id, T0.AddMinutes(2)));
+        Assert.True(await store.IsSessionRevokedAsync(id));
+
+        await store.SetEpochAsync(new RevocationEpoch(id, T0.AddHours(1)));
+        Assert.Equal(T0.AddHours(1), (await store.GetEpochAsync(id))!.NotBefore);
+
+        var state = await store.LoadStateAsync();
+        Assert.Contains(id, state.RevokedSessionIds);
+
+        var control = await registry.GetAsync("control");
+        Assert.NotNull(control);
+        Assert.Equal("other", control.UserId);
+        Assert.False(control.IsRevoked);
+        Assert.False(await store.IsSessionRevokedAsync("control"));
+    }
+
+    [Fact]
+    public async Task User_and_session_ids_are_case_sensitive()
+    {
+        var (registry, store) = CreateStore();
+        await registry.RegisterAsync(new SessionInfo("s1", "alice", null, T0, T0));
+        await registry.RegisterAsync(new SessionInfo("S2", "Alice", null, T0, T0));
+        await store.SetEpochAsync(new RevocationEpoch("alice", T0.AddHours(1)));
+
+        Assert.Equal("s1", Assert.Single(await registry.ListByUserAsync("alice")).SessionId);
+        Assert.Equal("S2", Assert.Single(await registry.ListByUserAsync("Alice")).SessionId);
+        Assert.Null(await store.GetEpochAsync("Alice"));
+
+        Assert.True(await store.RevokeSessionAsync("s1", T0));
+        Assert.True(await store.IsSessionRevokedAsync("s1"));
+        Assert.False(await store.IsSessionRevokedAsync("S1"));
+        Assert.Null(await registry.GetAsync("S1"));
+    }
+
+    [Fact]
+    public async Task Like_wildcards_are_not_patterns()
+    {
+        var (registry, _) = CreateStore();
+        await registry.RegisterAsync(new SessionInfo("pct", "a%", null, T0, T0));
+        await registry.RegisterAsync(new SessionInfo("ab", "ab", null, T0, T0));
+
+        Assert.Equal("ab", Assert.Single(await registry.ListByUserAsync("ab")).SessionId);
+        Assert.Equal("pct", Assert.Single(await registry.ListByUserAsync("a%")).SessionId);
+        Assert.Empty(await registry.ListByUserAsync("a_"));
+    }
+
+    [Fact]
+    public async Task Register_twice_keeps_the_original_owner_row()
+    {
+        var (registry, _) = CreateStore();
+        await registry.RegisterAsync(new SessionInfo("s1", "alice", "Firefox", T0, T0));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            registry.RegisterAsync(new SessionInfo("s1", "bob", "Chrome", T0.AddMinutes(1), T0.AddMinutes(1))));
+
+        var session = await registry.GetAsync("s1");
+        Assert.Equal("alice", session!.UserId);
+        Assert.Equal("Firefox", session.Device);
+        Assert.Equal(T0, session.IssuedAt);
+        Assert.Equal("s1", Assert.Single(await registry.ListByUserAsync("alice")).SessionId);
+        Assert.Empty(await registry.ListByUserAsync("bob"));
+    }
+
+    [Fact]
+    public async Task Null_and_empty_device_are_distinct()
+    {
+        var (registry, _) = CreateStore();
+        await registry.RegisterAsync(new SessionInfo("null-device", "alice", null, T0, T0));
+        await registry.RegisterAsync(new SessionInfo("empty-device", "alice", "", T0, T0));
+
+        Assert.Null((await registry.GetAsync("null-device"))!.Device);
+        Assert.Equal("", (await registry.GetAsync("empty-device"))!.Device);
+    }
+
+    [Fact]
+    public async Task Timestamps_with_offsets_compare_as_instants()
+    {
+        var (registry, _) = CreateStore();
+        var withOffset = new DateTimeOffset(2026, 3, 1, 14, 0, 0, TimeSpan.FromHours(2));
+        await registry.RegisterAsync(new SessionInfo("s1", "alice", null, withOffset, withOffset));
+
+        var session = await registry.GetAsync("s1");
+
+        Assert.Equal(T0, session!.IssuedAt);
+        Assert.Equal(T0, session.LastSeen);
+    }
+
+    [Fact]
+    public async Task Timestamps_before_1970_round_trip()
+    {
+        var (registry, _) = CreateStore();
+        var early = new DateTimeOffset(1960, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        await registry.RegisterAsync(new SessionInfo("s1", "alice", null, early, early));
+
+        Assert.Equal(early, (await registry.GetAsync("s1"))!.IssuedAt);
+    }
+
+    [Fact]
+    public async Task Revoke_rejects_empty_id()
+    {
+        var (_, store) = CreateStore();
+
+        await Assert.ThrowsAsync<ArgumentException>(() => store.RevokeSessionAsync("", T0));
+    }
+
+    [Fact]
+    public async Task Epoch_for_many_users_is_isolated()
+    {
+        var (_, store) = CreateStore();
+        for (var i = 0; i < 200; i++)
+        {
+            await store.SetEpochAsync(new RevocationEpoch($"user-{i}", T0.AddSeconds(i)));
+        }
+
+        for (var i = 0; i < 200; i++)
+        {
+            Assert.Equal(T0.AddSeconds(i), (await store.GetEpochAsync($"user-{i}"))!.NotBefore);
+        }
+
+        Assert.Equal(200, (await store.LoadStateAsync()).Epochs.Count);
+    }
 }
 
 public class InMemorySessionStoreTests : SessionStoreContractTests
@@ -223,6 +373,62 @@ public sealed class SqliteSessionStoreTests : SessionStoreContractTests, IDispos
         await store.RevokeSessionAsync("s1", DateTimeOffset.UnixEpoch.AddMinutes(1));
 
         Assert.True((await store.GetAsync("s1"))!.IsRevoked);
+    }
+
+    [Fact]
+    public async Task Sub_millisecond_precision_is_truncated_to_milliseconds()
+    {
+        var at = new DateTimeOffset(2026, 3, 1, 12, 0, 0, TimeSpan.Zero);
+        using var store = new SqliteSessionStore(ConnectionString);
+
+        await store.RegisterAsync(new SessionInfo("s1", "alice", null, at.AddTicks(5), at.AddTicks(5)));
+
+        var session = await store.GetAsync("s1");
+        Assert.Equal(at, session!.IssuedAt);
+        Assert.Equal(at, session.LastSeen);
+    }
+
+    [Fact]
+    public async Task Cancelled_token_is_honoured()
+    {
+        using var store = new SqliteSessionStore(ConnectionString);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        var at = new DateTimeOffset(2026, 3, 1, 12, 0, 0, TimeSpan.Zero);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            store.RegisterAsync(new SessionInfo("s1", "alice", null, at, at), cts.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => store.LoadStateAsync(cts.Token));
+    }
+
+    [Fact]
+    public async Task Database_path_with_spaces_and_unicode_works()
+    {
+        var at = new DateTimeOffset(2026, 3, 1, 12, 0, 0, TimeSpan.Zero);
+        var path = Path.Combine(Path.GetTempPath(), $"rev ocation-ü-{Guid.NewGuid():N}.db");
+        try
+        {
+            var connectionString = $"Data Source={path};Pooling=False";
+            using (var first = new SqliteSessionStore(connectionString))
+            {
+                await first.RegisterAsync(new SessionInfo("s1", "alice", null, at, at));
+                await first.RevokeSessionAsync("s1", at);
+            }
+
+            using var second = new SqliteSessionStore(connectionString);
+            Assert.True(File.Exists(path));
+            Assert.True(await second.IsSessionRevokedAsync("s1"));
+        }
+        finally
+        {
+            foreach (var file in new[] { path, path + "-wal", path + "-shm" })
+            {
+                if (File.Exists(file))
+                {
+                    File.Delete(file);
+                }
+            }
+        }
     }
 
     public void Dispose()
