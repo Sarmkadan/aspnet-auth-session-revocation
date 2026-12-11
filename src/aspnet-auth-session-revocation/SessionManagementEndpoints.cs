@@ -70,10 +70,15 @@ public static class SessionManagementEndpoints
             return MissingUser();
         }
 
+        if (!IsAcceptableId(sessionId))
+        {
+            return SessionNotFound();
+        }
+
         var session = await registry.GetAsync(sessionId, ct).ConfigureAwait(false);
         if (session is null || session.IsRevoked || !string.Equals(session.UserId, userId, StringComparison.Ordinal))
         {
-            return TypedResults.Problem(statusCode: StatusCodes.Status404NotFound, title: "Session not found", detail: "No active session with this id belongs to the current user.");
+            return SessionNotFound();
         }
 
         await service.RevokeSessionAsync(sessionId, userId, "user-revoked", ct).ConfigureAwait(false);
@@ -99,13 +104,24 @@ public static class SessionManagementEndpoints
         return TypedResults.Ok(new RevokeResult(count));
     }
 
-    private static async Task<Ok<RevokeResult>> RevokeUserAsync(
+    private static async Task<Results<Ok<RevokeResult>, ProblemHttpResult>> RevokeUserAsync(
         string userId, ClaimsPrincipal user, SessionRevocationService service, CancellationToken ct)
     {
+        if (!IsAcceptableId(userId))
+        {
+            return TypedResults.Problem(statusCode: StatusCodes.Status400BadRequest, title: "Invalid user id", detail: "The user id must be 1 to 256 characters without control characters.");
+        }
+
         var count = await service.RevokeUserAsync(userId, service.GetUserId(user), "admin-revoked", ct).ConfigureAwait(false);
         return TypedResults.Ok(new RevokeResult(count));
     }
 
     private static ProblemHttpResult MissingUser() =>
         TypedResults.Problem(statusCode: StatusCodes.Status400BadRequest, title: "Missing user id", detail: "The authenticated principal carries no user id claim.");
+
+    private static ProblemHttpResult SessionNotFound() =>
+        TypedResults.Problem(statusCode: StatusCodes.Status404NotFound, title: "Session not found", detail: "No active session with this id belongs to the current user.");
+
+    private static bool IsAcceptableId(string value) =>
+        value.Length is >= 1 and <= 256 && !value.Any(char.IsControl);
 }
